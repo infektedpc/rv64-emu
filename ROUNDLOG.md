@@ -283,6 +283,120 @@ pins c.fld (0x2000) as trapping.
   Round 3): no `rv64u*` binaries, no cross-gcc, no QEMU.
   Coverage relies on the targeted tests above.
 
+## Round 4b — D extension (2026-12-04)
+
+**What landed** (all in `rv-core`, plus one stale-trap test updated
+in `rv-linux-user`)
+
+- `rv-core/src/decode.rs`: `FloatLoad` / `FloatStore` take funct3 3
+  (FLD/FSD) with a new `is_double` flag; `Fma` accepts fmt=1 with
+  `is_double` (fmt 2/3 still reserved); FP-OP accepts the odd
+  `funct7` values (0x01/0x05/0x09/0x0d/0x11/0x15/0x21/0x2d/0x51/
+  0x61/0x71) plus FCVT.S.D (0x22, rs2 must be 1) and FCVT.D.S (0x23,
+  rs2 must be 0). funct7 0x79 (FMV.D.X) does not exist and stays
+  `Illegal` — the proven core implemented it; it is deliberately NOT
+  ported. Compressed: C.FLD/C.FSD (quadrant 0) and C.FLDSP/C.FSDSP
+  (quadrant 2) now expand to FLD/FSD, ported from the proven core's
+  layouts (incl. the c.fldsp immediate-field note); c.fldsp with
+  rd=x0 is `None` (reserved, matching c.lwsp/c.ldsp).
+- `rv-core/src/cpu.rs`: `execute_fma` takes `is_double` (D path:
+  `f64::mul_add`, same corrected negation as 4a — 0x47 negates c,
+  0x4b negates a, 0x4f negates both); new `execute_fp_op_d` —
+  FADD/SUB/MUL/DIV/SQRT.D, FSGNJ(N/X).D (bit ops, NaN payloads
+  preserved), FMIN/FMAX.D (non-NaN operand wins, signed-zero rules),
+  FCVT.W/WU/L/LU.D, FCVT.S.D/FCVT.D.S, FCVT.D.W/WU/L/LU,
+  FEQ/FLT/FLE.D, FCLASS.D, FMV.X.D (full 64 bits, no sign extension).
+  f64 stored raw in `fregs` (no NaN-boxing for doubles); `misa` now
+  reports D (bit 3). Stale tests updated: `illegal_instruction_traps`
+  and `trap_stops_the_run` now use FMV.D.X, `misa_reports_mac`
+  expects D set, `compressed_illegal_traps_with_halfword_tval` uses
+  c.fldsp rd=x0.
+- Rounding/fflags: same conventions as 4a — RNE real, other modes
+  accepted-as-RNE, RTZ on conversions (incl. FCVT.S.D and int→D,
+  where RTZ steps one ulp toward zero), fflags NV/DZ/OF/UF/NX
+  accumulated, sNaN→canonical NaN + NV, comparisons with NaN false.
+- Exactness for NX is exact in f64, not via f64 intermediates: FADD/
+  FSUB use TwoSum, FMA.D uses TwoProd+TwoSum, and FMUL/FDIV/FSQRT
+  use exact integer-mantissa comparison (`exact_mul_eq`: the 106-bit
+  mantissa product is exact). Porting surfaced a real gap in the
+  first attempt: Dekker TwoProd's intermediates round for subnormal
+  operands, so 2^-1074 * 0.5 missed UF+NX until the integer check
+  replaced it.
+
+**Verification**
+
+- `cargo test --workspace`: **123 passed, 0 failed** (rv-core 94,
+  rv-linux-user 22, rv-cli 7) — up from 113. New: 10 D execution
+  tests + D decode coverage in `decode.rs`. New coverage:
+  arithmetic incl. -0, infinities, NaN, sNaN/qNaN; FMA.D
+  single-rounding (a=1.6875, b=1+2^-49, c=-2^-52 → 0x3ffb00000000000c,
+  where double-rounding gives ...000d; FMSUB/FNMSUB/FNMADD bit
+  patterns also pinned, values checked against exact Fraction
+  arithmetic); conversions D↔S (incl. 1e300 → +inf + OF|NX, RTZ
+  truncation) and D↔int (incl. RNE ties, RTZ, overflow/NaN → max
+  int + NV, int→D NX incl. 2^53+3 RNE→2^53+4 / RTZ→2^53+2 and
+  u64::MAX RNE→2^64 / RTZ→2^64-2^11); comparisons + all ten
+  FCLASS.D classes; sign-injection (incl. NaN-payload preservation),
+  min/max NaN + signed-zero; fflags accumulation (DZ|OF|NX = 0x0d)
+  and frm/DYN (RTZ via frm=1); FMV.X.D bit-exactness (incl. no
+  sign-extension); FLD/FSD round-trip + misaligned traps;
+  compressed FLD/FSD/FLDSP/FSDSP execution with 2-byte fall-through.
+- `cargo test -p rv-cli`: **7 passed** — hello gate intact.
+- `cargo clippy --workspace --all-targets`: **0 warnings, 0 errors**
+  (one structural fix along the way: `execute_fma` takes its three
+  source registers as `[usize; 3]` to stay under the argument-count
+  lint).
+- `cargo fmt --check`: clean.
+
+**Deliberate differences from the proven core**
+
+- **FMA.D opcode mapping fixed** (same bug class as 4a): the proven
+  core negated the wrong operand for FMSUB/FNMSUB and read fmt off
+  the opcode (0x4b/0x4f), so FNMSUB/FNMADD were always "double"
+  and FMSUB was wrong. Here fmt comes from the decoder and the
+  negation follows the opcode (0x47→c, 0x4b→a, 0x4f→both).
+- **Conversions are rm-aware** (same fix as 4a): the proven core
+  always truncated float-to-int and ignored rm on int-to-float.
+- **FSGNJ.D is a bit op** (the proven core used float arithmetic,
+  which mangles NaN payloads and -0 handling).
+- **FMIN/FMAX.D use the spec's rules** (non-NaN operand wins,
+  signed-zero rules) instead of Rust's `min`/`max`.
+- **fflags are accumulated** (the proven core never set them), and
+  **FMV.D.X is not implemented** (it does not exist).
+- **NX is exact for D** via integer mantissas (see above); the
+  proven core set no fflags at all.
+
+## Round 4 — complete (F + D, 2026-12-04)
+
+Round 4a (F) + Round 4b (D) together: full single- and
+double-precision FP execution in `rv-core` — FLW/FLD, FSW/FSD,
+FMA.S/D (single-rounding, corrected opcode mapping), all FP-OP
+arithmetic / sign-injection / min-max / converts (S↔D, float↔int,
+rm-aware RNE/RTZ) / compares / FCLASS / FMV, plus compressed
+C.FLD/C.FSD/C.FLDSP/C.FSDSP, live fflags, and `misa` F+D bits set.
+Test counts: **123 passed, 0 failed** (rv-core 94, rv-linux-user 22,
+rv-cli 7), up from 102 at the end of Round 3 (113 after 4a, 123
+after 4b). Clippy 0 warnings, fmt clean, hello gate intact.
+
+**Known limits (whole of Round 4)**
+
+- Rounding is RNE-only in effect: RDN/RUP/RMM are accepted and
+  treated as RNE; only RTZ (directly or via frm/DYN) changes
+  behaviour, and only on conversions. FMA/arithmetic ignore rm
+  beyond acceptance.
+- FADD/FSUB/FMA NX uses exact TwoSum/TwoProd pairs; FMUL/FDIV/
+  FSQRT NX uses exact integer-mantissa comparison. The F-side
+  FDIV/FSQRT NX caveat from 4a stands (correctly-rounded f64
+  quotient/root, not exact) — the D side does not share it.
+- FCVT.S.LU for u64 > 2^53 goes through f64, so NX can be missed
+  on huge unsigned inputs (4a note, unchanged).
+- FMA.D exactness (TwoProd + TwoSum) degrades for subnormal or
+  overflowing intermediates, the same way the F side's does; no test
+  pins such a case.
+- **riscv-tests (RV64UF/RV64UD) NOT available offline** (same limit
+  as Round 3): no `rv64u*` binaries, no cross-gcc, no QEMU.
+  Coverage relies on the targeted tests above.
+
 ## Round 3 — M, A, C (2026-12-04)
 
 **What landed** (all in `rv-core`, plus a trace-path update in

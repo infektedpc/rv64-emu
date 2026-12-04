@@ -372,23 +372,24 @@ mod tests {
     #[test]
     fn trap_stops_the_run() {
         let mut emu = UserEmulator::new();
-        // An ELF whose only instruction is FLD (D extension, Round 4b):
-        // illegal. (funct3 = 3, rs1 = 2, rd = 1, imm = 0.)
-        let fld: u32 = (2 << 15) | (3 << 12) | (1 << 7) | 0x07;
+        // An ELF whose only instruction is FMV.D.X (funct7 0x79,
+        // which does not exist): illegal. (FLD used to be the
+        // example here; D landed in Round 4b.)
+        let fmvdx: u32 = (0x79 << 25) | (2 << 15) | (1 << 7) | 0x53;
         let elf = testelf::build_elf(
             0x10000 + testelf::header_size(1),
             &[testelf::SegmentSpec {
                 vaddr: 0x10000,
                 flags: crate::elf::PF_R | crate::elf::PF_X,
-                data: fld.to_le_bytes().to_vec(),
+                data: fmvdx.to_le_bytes().to_vec(),
                 memsz: 4,
             }],
         );
-        emu.load_elf(&elf, &["fld".to_string()], &[]).unwrap();
+        emu.load_elf(&elf, &["fmvdx".to_string()], &[]).unwrap();
         let result = emu.run(RunOptions::default());
         assert_eq!(
             result.outcome,
-            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fld as u64))
+            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, fmvdx as u64))
         );
     }
 
