@@ -143,6 +143,24 @@ impl UserEmulator {
         self.syscalls.brk()
     }
 
+    /// Capture guest stdout/stderr in memory instead of writing to
+    /// host stdio (differential mode and corpus tests). Call before
+    /// [`Self::run`]; read the buffers with [`Self::captured_stdout`]
+    /// / [`Self::captured_stderr`] afterwards.
+    pub fn enable_capture(&mut self) {
+        self.syscalls.enable_capture();
+    }
+
+    /// Guest bytes written to fd 1 since capture was enabled.
+    pub fn captured_stdout(&self) -> &[u8] {
+        self.syscalls.captured_stdout()
+    }
+
+    /// Guest bytes written to fd 2 since capture was enabled.
+    pub fn captured_stderr(&self) -> &[u8] {
+        self.syscalls.captured_stderr()
+    }
+
     /// Load an ELF, set up the initial stack + auxv, and point the
     /// CPU at the entry point in user mode. `argv[0]` should be the
     /// program name as invoked; `envp` entries are `KEY=VALUE`.
@@ -160,8 +178,16 @@ impl UserEmulator {
             envp,
             &info,
         );
-        // Fresh bridge state bounded by the real heap start.
+        // Fresh bridge state bounded by the real heap start. Capture
+        // is a harness setting, not per-program state: if it was
+        // enabled before the load, keep it (Round 5: the CLI enables
+        // capture before loading, and losing it silently emptied
+        // every differential comparison).
+        let capturing = self.syscalls.capturing();
         self.syscalls = SyscallState::new(info.brk, HEAP_LIMIT, stack_bottom(self.mem_size));
+        if capturing {
+            self.syscalls.enable_capture();
+        }
         self.cpu.pc = info.entry;
         self.cpu.privilege = PrivilegeMode::User;
         // a0 = argc, a1 = argv (the program also reads them off the

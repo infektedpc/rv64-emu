@@ -4,13 +4,27 @@
 //!
 //! ```text
 //! rv64-emu [--max-instructions N] [--trace] [--dump-regs]
-//!          [--env KEY=VAL ...] [--] <program> [args...]
+//!          [--env KEY=VAL ...]
+//!          [--expect-stdout FILE] [--expect-stderr FILE]
+//!          [--expect-exit CODE]
+//!          [--] <program> [args...]
 //! ```
 //!
 //! Loads a static riscv64 ELF and runs it in user mode. The
 //! process exit code is the guest's exit code; a guest trap,
 //! `EBREAK`, or an exhausted step budget exits non-zero with a
 //! message on stderr.
+//!
+//! Differential mode (`--expect-*`): instead of passing the guest's
+//! stdout/stderr through, the runner captures them and compares
+//! them (and the exit code) against the given files/code. A mismatch
+//! prints a diff (first differing byte/line) and exits 3; a match
+//! exits 0. A guest that traps, hits `EBREAK`, or exhausts its step
+//! budget never satisfies an expectation. This is the harness later
+//! rounds and Joel use to regression-test guest programs; the
+//! corpus in `rv-linux-user/tests/corpus.rs` drives the same checks
+//! in-process. There is no QEMU/oracle comparison anywhere —
+//! expectations are recorded files, not a second emulator.
 
 use std::process::ExitCode;
 
@@ -25,11 +39,22 @@ options:
   --trace                log pc + decoded instruction to stderr
   --dump-regs            dump registers to stderr on halt/trap
   --env KEY=VAL          set a guest environment variable (repeatable)
+  --expect-stdout FILE   differential mode: guest stdout must equal
+                         the file's bytes
+  --expect-stderr FILE   differential mode: guest stderr must equal
+                         the file's bytes
+  --expect-exit CODE     differential mode: guest exit code must be
+                         CODE (0..255)
   --                     end of options
   -h, --help             show this help
 
 The guest's exit code becomes this process's exit code. A guest
-trap, EBREAK, or exhausted step budget exits non-zero.";
+trap, EBREAK, or exhausted step budget exits non-zero.
+
+In differential mode (--expect-*), the guest's output is captured
+and compared instead of passed through: a match exits 0, a mismatch
+prints a diff to stderr and exits 3. A guest that traps, hits
+EBREAK, or exhausts its step budget never satisfies an expectation.";
 
 struct Args {
     program: String,
@@ -38,6 +63,9 @@ struct Args {
     max_instructions: u64,
     trace: bool,
     dump_regs: bool,
+    expect_stdout: Option<String>,
+    expect_stderr: Option<String>,
+    expect_exit: Option<i32>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -48,6 +76,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         max_instructions: 10_000_000,
         trace: false,
         dump_regs: false,
+        expect_stdout: None,
+        expect_stderr: None,
+        expect_exit: None,
     };
     let mut i = 0;
     let mut seen_dashdash = false;
@@ -81,6 +112,27 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     }
                     args.env.push(kv.clone());
                 }
+                "--expect-stdout" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--expect-stdout needs a file")?;
+                    args.expect_stdout = Some(f.clone());
+                }
+                "--expect-stderr" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--expect-stderr needs a file")?;
+                    args.expect_stderr = Some(f.clone());
+                }
+                "--expect-exit" => {
+                    i += 1;
+                    let n = argv.get(i).ok_or("--expect-exit needs a code")?;
+                    let code: i32 = n
+                        .parse()
+                        .map_err(|_| format!("--expect-exit: '{n}' is not a number"))?;
+                    if !(0..=255).contains(&code) {
+                        return Err("--expect-exit needs a code in 0..=255".into());
+                    }
+                    args.expect_exit = Some(code);
+                }
                 other => return Err(format!("unknown option: {other}")),
             }
             i += 1;
@@ -103,6 +155,134 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     Ok(args)
 }
 
+fn read_expect(path: &str) -> Result<Vec<u8>, ExitCode> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            eprintln!("rv64-emu: cannot read expectation file {path}: {e}");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// Print a clear diff for one stream: first differing byte, the
+/// line it is on, and the expected vs actual line text (lossy,
+/// truncated).
+fn print_stream_diff(label: &str, expected: &[u8], actual: &[u8]) {
+    eprintln!(
+        "rv64-emu: {label} mismatch: expected {} bytes, got {} bytes",
+        expected.len(),
+        actual.len()
+    );
+    let common = expected.len().min(actual.len());
+    match expected.iter().zip(actual.iter()).position(|(a, b)| a != b) {
+        Some(i) => {
+            let line = expected[..i].iter().filter(|&&b| b == b'\n').count() + 1;
+            eprintln!(
+                "rv64-emu: first difference at byte {i} (line {line}): expected {:#04x}, got {:#04x}",
+                expected[i], actual[i]
+            );
+            let line_start = expected[..i]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| p + 1);
+            let line_end = |buf: &[u8]| -> usize {
+                buf[line_start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(buf.len(), |p| line_start + p)
+            };
+            let trunc = |s: &str| -> String {
+                if s.len() > 120 {
+                    format!("{}...", &s[..120])
+                } else {
+                    s.to_string()
+                }
+            };
+            eprintln!(
+                "rv64-emu:   expected line {line}: {:?}",
+                trunc(&String::from_utf8_lossy(
+                    &expected[line_start..line_end(expected)]
+                ))
+            );
+            eprintln!(
+                "rv64-emu:   actual   line {line}: {:?}",
+                trunc(&String::from_utf8_lossy(
+                    &actual[line_start..line_end(actual)]
+                ))
+            );
+        }
+        None => {
+            if expected.len() != actual.len() {
+                eprintln!(
+                    "rv64-emu: one side is a prefix of the other (common prefix {common} bytes)"
+                );
+            }
+        }
+    }
+}
+
+/// Differential mode verdict: 0 when every expectation matches,
+/// 3 when any mismatches. A guest that did not exit normally can
+/// never satisfy an expectation.
+fn differential_exit(
+    args: &Args,
+    emu: &UserEmulator,
+    result: &rv_linux_user::RunResult,
+    expected_out: Option<&[u8]>,
+    expected_err: Option<&[u8]>,
+) -> ExitCode {
+    let mut ok = true;
+    match result.outcome {
+        RunOutcome::Exited(code) => {
+            if let Some(exp) = args.expect_exit {
+                if code != exp {
+                    eprintln!("rv64-emu: exit code mismatch: expected {exp}, got {code}");
+                    ok = false;
+                }
+            }
+        }
+        RunOutcome::Trapped(ref trap) => {
+            eprintln!(
+                "rv64-emu: guest trapped: {:?} (tval {:#x}) at pc {:#x} after {} steps; expectations cannot be satisfied",
+                trap.kind, trap.tval, emu.cpu.pc, result.steps
+            );
+            ok = false;
+        }
+        RunOutcome::Ebreak => {
+            eprintln!(
+                "rv64-emu: guest hit EBREAK at pc {:#x} after {} steps; expectations cannot be satisfied",
+                emu.cpu.pc, result.steps
+            );
+            ok = false;
+        }
+        RunOutcome::MaxSteps => {
+            eprintln!(
+                "rv64-emu: step budget exhausted ({} instructions) at pc {:#x}; expectations cannot be satisfied",
+                result.steps, emu.cpu.pc
+            );
+            ok = false;
+        }
+    }
+    if let Some(exp) = expected_out {
+        if emu.captured_stdout() != exp {
+            print_stream_diff("stdout", exp, emu.captured_stdout());
+            ok = false;
+        }
+    }
+    if let Some(exp) = expected_err {
+        if emu.captured_stderr() != exp {
+            print_stream_diff("stderr", exp, emu.captured_stderr());
+            ok = false;
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&argv) {
@@ -122,9 +302,31 @@ fn main() -> ExitCode {
         }
     };
 
+    // Differential mode: read the expected outputs up front so a
+    // missing file is a usage error (exit 2), not a guest failure.
+    let differential =
+        args.expect_stdout.is_some() || args.expect_stderr.is_some() || args.expect_exit.is_some();
+    let expected_out = match &args.expect_stdout {
+        Some(f) => match read_expect(f) {
+            Ok(b) => Some(b),
+            Err(code) => return code,
+        },
+        None => None,
+    };
+    let expected_err = match &args.expect_stderr {
+        Some(f) => match read_expect(f) {
+            Ok(b) => Some(b),
+            Err(code) => return code,
+        },
+        None => None,
+    };
+
     let mut emu = UserEmulator::new();
+    if differential {
+        emu.enable_capture();
+    }
     let mut guest_argv = vec![args.program.clone()];
-    guest_argv.extend(args.guest_args);
+    guest_argv.extend(args.guest_args.iter().cloned());
     if let Err(e) = emu.load_elf(&bytes, &guest_argv, &args.env) {
         eprintln!("rv64-emu: cannot load {}: {e}", args.program);
         return ExitCode::from(1);
@@ -135,6 +337,15 @@ fn main() -> ExitCode {
         trace: args.trace,
     };
     let result = emu.run(opts);
+    if differential {
+        return differential_exit(
+            &args,
+            &emu,
+            &result,
+            expected_out.as_deref(),
+            expected_err.as_deref(),
+        );
+    }
     match result.outcome {
         RunOutcome::Exited(code) => {
             if args.dump_regs {

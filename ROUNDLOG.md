@@ -516,3 +516,132 @@ after 4b). Clippy 0 warnings, fmt clean, hello gate intact.
 - Compressed fetch reads two halves through the bus; a 32-bit
   instruction straddling a page boundary faults on the second
   half as `InstructionAccessFault`.
+
+## Round 5 — Differential harness & hardening (2026-12-04)
+
+**What landed**
+
+- `rv-cli` differential mode (`rv-cli/src/main.rs`): `--expect-stdout
+  <file> --expect-stderr <file> --expect-exit <code>` runs the guest,
+  captures its output, and compares. Match exits 0 silently; mismatch
+  prints a diff (first differing byte, line number, expected vs actual
+  line text) to stderr and exits 3. A guest that traps, hits EBREAK,
+  or exhausts its step budget never satisfies an expectation. Missing
+  expectation files and out-of-range exit codes are usage errors
+  (exit 2). Documented in `rv-cli` usage, the workspace README (which
+  also drops the stale "differential harness vs QEMU" wording), and
+  `rv-cli/tests/differential.rs` (7 tests).
+- Test-program corpus (`rv-linux-user/src/testelf.rs` encoders +
+  `GuestProgram` builder, `rv-linux-user/tests/corpus.rs`, 12 tests):
+  hand-assembled guest programs per extension/edge case, each with
+  recorded expected stdout/exit or trap kind, driven in-process:
+  - M: div-by-zero, INT64_MIN/-1, MULH vs MULHSU vs MULHU.
+  - A: AMO ops (incl. W-form), LR/SC success + failure (wrong
+    address, overlapping store).
+  - C: compressed branches/jumps, c.addi4spn, sp-relative loads.
+  - F/D: FMA single-rounding cases, conversions with overflow,
+    FCLASS (all ten classes), NaN-boxing round-trip.
+  - CSR: illegal CSR from U-mode, read-only CSR write fault,
+    satp WARL (Sv57 rejected, Sv39 accepted, fcsr readback).
+  - Decoder: illegal encodings trap, reserved compressed encoding,
+    JALR clearing bit 0, x0 hardwired under every write path
+    (lui/addi/add/lw/AMO/csrrw/jal/jalr).
+- Fuzz/invariant runs (`rv-linux-user/tests/fuzz.rs`, 1 test, 64
+  seeds): deterministic xorshift64 generator emitting random valid
+  RV64 sequences (R/OP-IMM/loads/stores/branches/JAL/JALR/AMO/FP/
+  compressed via `expand_compressed`), run bounded (8192 steps),
+  asserting after each run: no panic, x0 == 0, pc 2-byte aligned,
+  fcsr fflags only gains bits (prologue sets all of them; no CSR
+  instructions are generated), data page still readable. 64 seeds:
+  57 trapped, 7 max-steps. A one-off 2000-seed sweep also passed
+  (1893 trapped, 107 max-steps) with no invariant violations.
+- Syscall hardening (`rv-linux-user/src/syscall.rs`,
+  `syscall_edge_cases_round5`): write/read count 0 (valid fd -> 0,
+  bad/wrong-direction fd -> -EBADF), brk below heap start refused,
+  mmap/munmap length 0 -> -EINVAL, munmap of unmapped range -> 0,
+  munmap out-of-range/unaligned -> -EINVAL, openat nonexistent ->
+  -ENOENT, read from a directory fd -> -EISDIR, open(O_RDWR) on a
+  directory -> -EISDIR at open time, clock_gettime bad clockid ->
+  -EINVAL and bad pointer -> -EFAULT, unknown syscall -> -ENOSYS.
+
+**Bugs found and fixed (CPU/bridge — real)**
+
+- **FCLASS decoder rejected genuine FCLASS.** The FP-OP arm
+  required `funct3 == 0 && rs2 <= 1` for funct7 0x70/0x71, but real
+  FCLASS.S/D has funct3=1, rs2=1 (FMV.X has funct3=0, rs2=0). The
+  decoder accepted the reserved funct3=0/rs2=1 form and rejected
+  real FCLASS. Fixed in `rv-core/src/decode.rs` (validation now
+  `(funct3 == 0 && rs2 == 0) || (funct3 == 1 && rs2 == 1)`); the
+  Round 4 FCLASS tests had encoded the reserved form and were
+  corrected to funct3=1. Found by the corpus F/D programs.
+- **CSRRS/CSRRC to a read-only CSR did not fault.** `execute_csr`
+  only faulted CSRRW to counter CSRs; CSRRS/CSRRC with a nonzero
+  source, and CSRRW to other read-only CSRs (e.g. mhartid), slipped
+  through. Fixed with the general rule: fault IllegalInstruction
+  when the instruction writes and CSR address bits [11:10] == 0b11.
+  New test `csr_read_only_write_faults_for_all_write_forms`.
+- **read/write with count 0 returned 0 for any fd.** Linux returns
+  -EBADF for a bad or wrong-direction fd even with count 0. Both
+  syscalls now validate the fd before the count-0 shortcut.
+- **`load_elf` wiped stdout/stderr capture.** It replaces the
+  syscall state, so capture enabled before loading (what the CLI
+  does in differential mode) was silently discarded and every
+  comparison saw 0 bytes. `load_elf` now preserves the capture
+  setting across the state reset (`SyscallState::capturing()`).
+
+**Bugs found in the test harness itself (not the CPU)**
+
+- `li64` sign-extended the low 32 bits, borrowing from the high
+  part (u64::MAX assembled as 0xfffffffeffffffff). Fixed by
+  zero-extending the low part before the final add.
+- C program used `addi(sp, sp, 0x800)`, which does not fit a
+  12-bit immediate and decoded as -2048. Fixed to lui + addi -2048.
+- F/D programs used funct7 0xe0/0xf0/0xe1 for FMV ops; those exceed
+  7 bits and truncated to different instructions. Correct: FMV.X.W
+  0x70, FMV.W.X 0x78, FMV.X.D 0x71.
+- A program: W-form AMO used the wrong cell address; and AMO.W
+  writes only 32 bits, so the 64-bit cell reads
+  0x0000_0000_ffff_ffff, not u64::MAX.
+- Corpus F/D expectations used the raw 32-bit FMV.X.W result;
+  FMV.X.W sign-extends, so fnmsub/fnmadd expect
+  0xffff_ffff_c03a_8fe4 / 0xffff_ffff_c03a_8fe3.
+- The write-to-a-directory-fd expectation was -EISDIR; Linux
+  returns -EBADF because the fd is O_RDONLY (access mode is
+  checked before file type). Test corrected, plus the O_RDWR
+  open-time -EISDIR case.
+- Misaligned-fetch guest program replaced: JALR clears bit 0 of
+  its target, so guest code with C enabled cannot produce an odd
+  pc; replaced with a JALR-clears-bit-0 program. Odd-pc fetch is
+  already covered by the rv-core `misaligned_pc_traps` unit test
+  (direct pc set).
+
+**Test counts**
+
+- Total **145** (was 123 at the start of the round): rv-core 95,
+  rv-linux-user lib 23, corpus 12, fuzz 1, rv-cli hello 7,
+  rv-cli differential 7. All green.
+- `cargo clippy --workspace --all-targets`: zero errors, zero
+  warnings (three Round 5 warnings cleaned: empty line after a
+  doc comment in csr.rs, `* -1` in testelf.rs, unused import in
+  differential.rs).
+- `cargo fmt --check`: clean.
+
+**Known limits / deferred**
+
+- **No differential oracle.** No QEMU, no cross-gcc, no
+  riscv-tests offline (same as Rounds 3–4). The harness compares
+  against recorded expectations and invariants only; nothing in
+  this round claims a QEMU comparison.
+- **Sv39 deferred to Round 6** (page-table walk not yet
+  implemented): misaligned superpages, permission bits, A/D
+  updates all wait for the walk.
+- RNE-only rounding unchanged; FlatMemory still faults on
+  misaligned multi-byte accesses; no real cross-compiled binary
+  run yet (same limits as Rounds 2–4).
+- JALR clears bit 0, so an odd pc is unreachable from guest code
+  with C enabled; a genuinely misaligned fetch is reachable only
+  via trap return (Round 6) or a direct pc set.
+- Fuzz invariants are the ones the task listed (x0, pc alignment,
+  fflags monotonicity, bus integrity, bounded steps); it does not
+  check outputs, and CSR instructions are excluded from the
+  generated body so the fflags invariant stays meaningful.

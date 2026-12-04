@@ -177,6 +177,10 @@ pub struct SyscallState {
     mmaps: Vec<MmapAlloc>,
     monotonic_start: Instant,
     rlimits: HashMap<u32, (u64, u64)>,
+    /// When set (differential mode / corpus tests), guest writes to
+    /// fd 1/2 are captured here instead of going to host stdio.
+    captured_out: Option<Vec<u8>>,
+    captured_err: Option<Vec<u8>>,
 }
 
 impl SyscallState {
@@ -214,11 +218,39 @@ impl SyscallState {
             mmaps: Vec::new(),
             monotonic_start: Instant::now(),
             rlimits,
+            captured_out: None,
+            captured_err: None,
         }
     }
 
     pub fn brk(&self) -> u64 {
         self.brk
+    }
+
+    /// Capture guest stdout/stderr in memory instead of writing to
+    /// host stdio (differential mode and corpus tests). The buffers
+    /// start empty; read them with [`Self::captured_stdout`] /
+    /// [`Self::captured_stderr`].
+    pub fn enable_capture(&mut self) {
+        self.captured_out = Some(Vec::new());
+        self.captured_err = Some(Vec::new());
+    }
+
+    /// Whether capture is enabled (both buffers present).
+    pub fn capturing(&self) -> bool {
+        self.captured_out.is_some() && self.captured_err.is_some()
+    }
+
+    /// Guest bytes written to fd 1 since capture was enabled (empty
+    /// when capture is off).
+    pub fn captured_stdout(&self) -> &[u8] {
+        self.captured_out.as_deref().unwrap_or(&[])
+    }
+
+    /// Guest bytes written to fd 2 since capture was enabled (empty
+    /// when capture is off).
+    pub fn captured_stderr(&self) -> &[u8] {
+        self.captured_err.as_deref().unwrap_or(&[])
     }
 
     /// Handle one ECALL: read `a7`/`a0`–`a5` from the CPU, dispatch,
@@ -367,6 +399,16 @@ impl SyscallState {
     // --- read / write / openat / close / lseek ---
 
     fn sys_read(&mut self, cpu: &mut Cpu<FlatMemory>, fd: i32, buf: u64, len: usize) -> i64 {
+        // Linux returns -EBADF for a bad fd even with count 0, so the
+        // fd is validated before the count-0 shortcut. (Round 5:
+        // count 0 used to return 0 for any fd, including a bad one
+        // or a write-only one.)
+        if !matches!(
+            self.fds.get(&fd),
+            Some(GuestFd::Stdin) | Some(GuestFd::File { .. })
+        ) {
+            return -EBADF;
+        }
         if len == 0 {
             return 0;
         }
@@ -393,6 +435,14 @@ impl SyscallState {
     }
 
     fn sys_write(&mut self, cpu: &mut Cpu<FlatMemory>, fd: i32, buf: u64, len: usize) -> i64 {
+        // Same fd-first rule as read: a bad or read-only fd is -EBADF
+        // even with count 0 (Round 5; count 0 used to return 0).
+        if !matches!(
+            self.fds.get(&fd),
+            Some(GuestFd::Stdout) | Some(GuestFd::Stderr) | Some(GuestFd::File { .. })
+        ) {
+            return -EBADF;
+        }
         if len == 0 {
             return 0;
         }
@@ -401,8 +451,22 @@ impl SyscallState {
             Err(e) => return e,
         };
         let r = match self.fds.get_mut(&fd) {
-            Some(GuestFd::Stdout) => std::io::stdout().write_all(&data),
-            Some(GuestFd::Stderr) => std::io::stderr().write_all(&data),
+            Some(GuestFd::Stdout) => {
+                if let Some(cap) = self.captured_out.as_mut() {
+                    cap.extend_from_slice(&data);
+                    Ok(())
+                } else {
+                    std::io::stdout().write_all(&data)
+                }
+            }
+            Some(GuestFd::Stderr) => {
+                if let Some(cap) = self.captured_err.as_mut() {
+                    cap.extend_from_slice(&data);
+                    Ok(())
+                } else {
+                    std::io::stderr().write_all(&data)
+                }
+            }
             Some(GuestFd::File { file, .. }) => file.write_all(&data),
             Some(GuestFd::Stdin) => return -EBADF,
             None => return -EBADF,
@@ -1337,6 +1401,164 @@ mod tests {
             [0, 999, 0, scratch + 0x400, 0, 0],
         );
         assert_eq!(r, -EINVAL);
+    }
+
+    #[test]
+    fn syscall_edge_cases_round5() {
+        let (mut cpu, mut state) = fixture();
+        let scratch = 0x30000u64;
+        cpu.bus.map(scratch, 0x1000, Perms::RW);
+
+        // write/read with count 0: valid fd -> 0, without touching
+        // the (bad) pointer.
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_WRITE,
+            [1, 0xdead_0000, 0, 0, 0, 0],
+        );
+        assert_eq!(r, 0);
+        let r = call(&mut state, &mut cpu, SYS_READ, [0, 0xdead_0000, 0, 0, 0, 0]);
+        assert_eq!(r, 0);
+        // ...but a bad fd is -EBADF even with count 0 (Round 5 fix:
+        // count 0 used to return 0 for any fd).
+        let r = call(&mut state, &mut cpu, SYS_WRITE, [99, 0x10000, 0, 0, 0, 0]);
+        assert_eq!(r, -EBADF);
+        let r = call(&mut state, &mut cpu, SYS_READ, [99, 0x10000, 0, 0, 0, 0]);
+        assert_eq!(r, -EBADF);
+        // Wrong direction with count 0 is -EBADF too.
+        let r = call(&mut state, &mut cpu, SYS_READ, [1, 0x10000, 0, 0, 0, 0]);
+        assert_eq!(r, -EBADF);
+        let r = call(&mut state, &mut cpu, SYS_WRITE, [0, 0x10000, 0, 0, 0, 0]);
+        assert_eq!(r, -EBADF);
+
+        // brk below the heap start is refused (returns current brk).
+        let start = state.brk();
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_BRK,
+            [start - 0x1000, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(r as u64, start);
+        assert_eq!(state.brk(), start);
+        // brk(1) (below the heap start, nonzero) is refused too.
+        let r = call(&mut state, &mut cpu, SYS_BRK, [1, 0, 0, 0, 0, 0]);
+        assert_eq!(r as u64, start);
+
+        // mmap length 0 -> -EINVAL; munmap length 0 -> -EINVAL.
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_MMAP,
+            [0, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+        );
+        assert_eq!(r, -EINVAL);
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_MUNMAP,
+            [0x0F00_0000, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(r, -EINVAL);
+        // munmap of a never-mapped range inside the address space is
+        // a no-op success (Linux semantics), not an error.
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_MUNMAP,
+            [0x0F00_0000, 4096, 0, 0, 0, 0],
+        );
+        assert_eq!(r, 0);
+        // munmap outside the address space -> -EINVAL; unaligned -> -EINVAL.
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_MUNMAP,
+            [0xdead_0000, 4096, 0, 0, 0, 0],
+        );
+        assert_eq!(r, -EINVAL);
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_MUNMAP,
+            [0x0F00_0001, 4096, 0, 0, 0, 0],
+        );
+        assert_eq!(r, -EINVAL);
+
+        // openat of a nonexistent path -> -ENOENT.
+        guest_str(&mut cpu, scratch, b"/nonexistent/rv64-emu-nope\0");
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD as u64, scratch, 0, 0, 0, 0],
+        );
+        assert_eq!(r, -ENOENT);
+
+        // Read from a directory fd -> -EISDIR; count 0 on it -> 0.
+        guest_str(&mut cpu, scratch, b"/tmp\0");
+        let fd = call(
+            &mut state,
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD as u64, scratch, O_DIRECTORY, 0, 0, 0],
+        );
+        assert!(fd >= 3, "openat /tmp failed: {fd}");
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_READ,
+            [fd as u64, scratch + 0x100, 10, 0, 0, 0],
+        );
+        assert_eq!(r, -EISDIR);
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_READ,
+            [fd as u64, scratch + 0x100, 0, 0, 0, 0],
+        );
+        assert_eq!(r, 0);
+        // Write to a directory fd: the fd is O_RDONLY, so Linux
+        // returns -EBADF (access mode is checked before file type).
+        // A writable directory fd cannot exist: opening a directory
+        // O_RDWR fails at open time with -EISDIR.
+        guest_str(&mut cpu, scratch + 0x100, b"xx");
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_WRITE,
+            [fd as u64, scratch + 0x100, 2, 0, 0, 0],
+        );
+        assert_eq!(r, -EBADF);
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_OPENAT,
+            [AT_FDCWD as u64, scratch, 2, 0, 0, 0],
+        );
+        assert_eq!(r, -EISDIR);
+
+        // clock_gettime with a bad clockid -> -EINVAL.
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_CLOCK_GETTIME,
+            [999, scratch + 0x200, 0, 0, 0, 0],
+        );
+        assert_eq!(r, -EINVAL);
+        // ...and with a bad timespec pointer -> -EFAULT.
+        let r = call(
+            &mut state,
+            &mut cpu,
+            SYS_CLOCK_GETTIME,
+            [CLOCK_REALTIME, 0xdead_0000, 0, 0, 0, 0],
+        );
+        assert_eq!(r, -EFAULT);
+
+        // Unknown syscall -> -ENOSYS (with arbitrary args).
+        let r = call(&mut state, &mut cpu, 12345, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(r, -ENOSYS);
     }
 
     #[test]
