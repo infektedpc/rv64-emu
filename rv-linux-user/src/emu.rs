@@ -190,11 +190,29 @@ impl UserEmulator {
         while steps < opts.max_steps {
             if opts.trace {
                 let pc = self.cpu.pc;
-                match self.cpu.bus.fetch_u32(pc) {
-                    Ok(raw) => eprintln!(
-                        "trace pc={pc:#x} raw={raw:#010x} {:?}",
-                        rv_core::decode(raw)
-                    ),
+                match self.cpu.bus.fetch_u16(pc) {
+                    Ok(half) if half & 0x3 != 0x3 => {
+                        // Compressed instruction: expand, then decode.
+                        match rv_core::decode::expand_compressed(half) {
+                            Some(expanded) => eprintln!(
+                                "trace pc={pc:#x} raw={half:#06x} {:?}",
+                                rv_core::decode(expanded)
+                            ),
+                            None => {
+                                eprintln!("trace pc={pc:#x} raw={half:#06x} Illegal")
+                            }
+                        }
+                    }
+                    Ok(half) => match self.cpu.bus.fetch_u16(pc.wrapping_add(2)) {
+                        Ok(hi) => {
+                            let raw = half as u32 | ((hi as u32) << 16);
+                            eprintln!(
+                                "trace pc={pc:#x} raw={raw:#010x} {:?}",
+                                rv_core::decode(raw)
+                            );
+                        }
+                        Err(_) => eprintln!("trace pc={pc:#x} <unmapped>"),
+                    },
                     Err(_) => eprintln!("trace pc={pc:#x} <unmapped>"),
                 }
             }
@@ -354,23 +372,23 @@ mod tests {
     #[test]
     fn trap_stops_the_run() {
         let mut emu = UserEmulator::new();
-        // An ELF whose only instruction is MUL (Round 3): illegal.
-        // (funct3 = 0, so the funct3 field is omitted.)
-        let mul: u32 = (0x01 << 25) | (3 << 20) | (2 << 15) | (1 << 7) | 0x33;
+        // An ELF whose only instruction is FLW (F extension, Round 4):
+        // illegal. (funct3 = 2, rs1 = 2, rd = 1, imm = 0.)
+        let flw: u32 = (2 << 15) | (2 << 12) | (1 << 7) | 0x07;
         let elf = testelf::build_elf(
             0x10000 + testelf::header_size(1),
             &[testelf::SegmentSpec {
                 vaddr: 0x10000,
                 flags: crate::elf::PF_R | crate::elf::PF_X,
-                data: mul.to_le_bytes().to_vec(),
+                data: flw.to_le_bytes().to_vec(),
                 memsz: 4,
             }],
         );
-        emu.load_elf(&elf, &["mul".to_string()], &[]).unwrap();
+        emu.load_elf(&elf, &["flw".to_string()], &[]).unwrap();
         let result = emu.run(RunOptions::default());
         assert_eq!(
             result.outcome,
-            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, mul as u64))
+            RunOutcome::Trapped(Trap::new(TrapKind::IllegalInstruction, flw as u64))
         );
     }
 

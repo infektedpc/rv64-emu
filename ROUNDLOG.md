@@ -186,3 +186,123 @@ slots (values set by the handoff code in a later round).
   for large transfers); bulk fast paths are a later optimisation.
 - `Cpu::run` is not used by the emulator loop (it stops at the
   first ECALL); the loop steps the CPU directly.
+
+## Round 3 — M, A, C (2026-12-04)
+
+**What landed** (all in `rv-core`, plus a trace-path update in
+`rv-linux-user`)
+
+- `rv-core/src/decode.rs`:
+  - M: opcode 0x33/0x3b with `funct7` 0x01 now decode to `Op` /
+    `OpW` (all eight funct3 values for 64-bit; 0/4/5/6/7 for W).
+  - A: new `Instruction::Amo { funct3, funct5, aq, rl, rd, rs1,
+    rs2 }` for opcode 0x2f; funct3 2 (W) / 3 (D) only, funct5 in
+    {0,1,2,3,4,8,12,16,20,24,28}; aq/rl bits accepted.
+  - C: new `expand_compressed(u16) -> Option<u32>`, ported from
+    the proven core's `expand_compressed` with its fixed bugs
+    carried over (c.addi4spn rd′ = bits[4:2], c.ldsp/c.lwsp
+    immediate fields, CA-format selector bit 12, c.srli funct3 5,
+    c.lui 6-bit sign extension, compressed control flow via the
+    expanded instruction's next-pc). F/D compressed forms
+    (c.fld/c.fsd/c.fldsp/c.fsdsp) expand to `None` until Round 4.
+    Two stricter-than-proven-core reserved checks added:
+    c.lwsp/c.ldsp with rd=x0 and c.jr with rs1=x0 are `None`
+    (reserved per the C spec). C.SRLI/C.SRAI/C.SLLI with shamt=0
+    are HINTs, not reserved — they expand to a no-op shift, as
+    the proven core did (verified against the ratified C spec).
+- `rv-core/src/cpu.rs`:
+  - Fetch is in 16-bit halves (`fetch_u16`, new `MemoryBus`
+    hook alongside `fetch_u32`): IALIGN=16, any 2-byte-aligned
+    pc is a valid fetch address, 32-bit instructions may start
+    on a 2-byte boundary, odd pcs still fault as
+    `InstructionAddressMisaligned`. Compressed instructions
+    expand and execute with a 2-byte fall-through (link values
+    and branch targets are pc+2-relative); a reserved expansion
+    traps as `IllegalInstruction` with the halfword as `tval`.
+  - M execution in `Op`/`OpW`: MUL, MULH, MULHSU, MULHU, DIV,
+    DIVU, REM, REMU + W variants, via 128-bit products and the
+    spec edge cases: /0 → quotient all 1s (-1 / 0), remainder =
+    dividend; INT64_MIN / -1 → INT64_MIN, remainder 0 (and the
+    i32 equivalents for the W forms).
+  - A execution in new `execute_amo`, through the `MemoryBus`
+    (permission/alignment faults surface as traps; misaligned
+    AMO/LR/SC fault as Store/AMO address misaligned, cause 6):
+    all 10 AMO ops × W/D, LR sets `Cpu::reservation`, SC
+    succeeds only while the reservation still names that
+    address (0 on success, 1 on failure) and always clears it.
+    Any store to the reserved address (plain store, AMO store)
+    clears it, as does any exception (cleared in `step()` on
+    every non-`Ran` outcome).
+  - `misa` now reports A (bit 0), C (bit 2), M (bit 12) alongside
+    I/S/U; F/D bits wait for Round 4.
+- `rv-core/src/mmu.rs`: `MemoryBus::fetch_u16` added (default =
+  plain read; Round 6 overrides it with `fetch_u32`).
+- `rv-core/src/lib.rs`: `expand_compressed` re-exported.
+- `rv-linux-user/src/emu.rs`: `--trace` now fetches in halves
+  and prints the expanded form for compressed instructions
+  (a 2-byte-aligned pc used to print `<unmapped>`).
+- Tests updated for the new semantics: Round 1's
+  `illegal_instruction_traps` (mul) and `misaligned_pc_traps`
+  (pc 0x1002) and Round 2's `trap_stops_the_run` (MUL ELF) now
+  use still-illegal examples (FLW / odd pc).
+
+**Verification**
+
+- `cargo test --workspace`: **102 passed, 0 failed** (rv-core
+  73, rv-linux-user 22, rv-cli 7) — up from 77. New: M (3
+  tests: mul/mulh/mulhsu/mulhu incl. the distinguishing
+  INT64_MIN × -1 case, div/rem edge cases, W variants),
+  A (7: all 10 AMO ops in D, W forms with sign-extension,
+  aq/rl accepted, LR/SC success/failure/wrong-address/
+  intervening-store, W variants, misaligned traps, unmapped
+  LR trap), C (decode 2: expansion spot checks incl. the
+  proven-core bug cases 0x0080/0x66a2/0x800d/0x8c05 and
+  reserved encodings; execute 11: pc+2 advancement,
+  addi4spn writing x8 not x9, load/store round-trips incl.
+  c.ldsp/c.lwsp immediates, immediate/shift/CA arithmetic,
+  addi16sp + lui sign extension, mv/add, c.j/beqz/bnez,
+  c.jr/c.jalr with pc+2 link, c.ebreak, illegal halfword
+  tval, mixed 16/32-bit fetch at a 2-byte boundary, misa
+  bits).
+- `cargo test -p rv-cli`: **7 passed** — hello gate intact.
+- `cargo clippy --workspace --all-targets`: **0 warnings,
+  0 errors** (two ported `as u32` casts removed).
+- `cargo fmt --check`: clean.
+- **riscv-tests (RV64UM/RV64UA/RV64UC): NOT available
+  offline.** No `rv64u*` binaries, no riscv-tests tree, and
+  nothing in the cargo registry in the sandbox; there is also
+  no riscv64 cross-gcc or QEMU to build or run them with.
+  Coverage relies on the targeted tests above. A real
+  cross-compiled static binary remains untested (same limit
+  as Round 2).
+
+**Deliberate differences from the proven core**
+
+- **MULH/MULHSU are architecturally correct here.** The proven
+  core computed both as `(a as i128).wrapping_mul(b as i128)`
+  — `u64 as i128` zero-extends, so both were MULHU semantics.
+  Here MULH is signed×signed, MULHSU is signed rs1 × unsigned
+  rs2, MULHU is unsigned×unsigned (128-bit products, high 64).
+  The `mul_and_mulh_variants` test pins the difference:
+  INT64_MIN × -1 gives MULH high 0, MULHSU high
+  0x8000_0000_0000_0000, MULHU high 0x7fff_ffff_ffff_ffff.
+- aq/rl bits are accepted and ignored (ordering is a no-op on
+  this single-hart in-order emulator).
+- LR/SC reservation granularity is exact-address: only a store
+  to the exact reserved address clears it (not an overlapping
+  store of a different size).
+- The two extra reserved-encoding checks above (c.lwsp/c.ldsp
+  rd=x0, c.jr rs1=x0) go beyond the proven core, which expanded
+  them.
+
+**Known limits / deferred to later rounds**
+
+- F/D (Round 4): FLW/FSW and c.fld/c.fsd/c.fldsp/c.fsdsp still
+  decode to `Illegal` / expand to `None`.
+- No fence-acquire/release semantics beyond accepting aq/rl;
+  no multi-hart (single hart only, so no real contention).
+- `FlatMemory` still faults on misaligned multi-byte accesses
+  (Round 1 difference, unchanged).
+- Compressed fetch reads two halves through the bus; a 32-bit
+  instruction straddling a page boundary faults on the second
+  half as `InstructionAccessFault`.
