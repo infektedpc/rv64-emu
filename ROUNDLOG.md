@@ -645,3 +645,138 @@ after 4b). Clippy 0 warnings, fmt clean, hello gate intact.
   fflags monotonicity, bus integrity, bounded steps); it does not
   check outputs, and CSR instructions are excluded from the
   generated body so the fflags invariant stays meaningful.
+
+## Round 6a — Trap machinery + Sv39 (2026-12-04)
+
+**What landed** (all in `rv-core`, plus a minimal bridge adaptation
+in `rv-linux-user`)
+
+- `rv-core/src/decode.rs`: `Instruction::Mret` / `Sret` / `Wfi` /
+  `SfenceVma { rs1, rs2 }` (SYSTEM funct3-0 encodings 0x302 /
+  0x102 / 0x105; SFENCE.VMA matched on funct7 0x09, not the whole
+  immediate — the proven core's fix #11: 0x7b2 is DRET, not
+  SFENCE.VMA, and DRET stays `Illegal` here, no debugger).
+- `rv-core/src/cpu.rs` — traps are now *taken*, not reported:
+  `step()` takes every synchronous exception via `take_trap`
+  (`*epc` = faulting pc, `*cause`, `*tval`, MPP/SPP saved,
+  MPIE/SPIE saved + MIE/SIE cleared, privilege to M — or S if
+  delegated — pc to `*tvec` direct for exceptions). ECALL
+  (cause 8/9/11 by mode, `*tval` 0) and EBREAK (cause 3, `*tval`
+  the faulting pc) are taken traps too, and still return their
+  `StepOutcome::Ecall` / `Ebreak` so the bridge keeps its hook.
+  `take_interrupt` (cause bit 63 set, `*epc` = next instruction,
+  `*tval` 0, vectored `*tvec` = base + 4*cause when mode is 1).
+  `check_interrupts` at instruction boundaries in spec priority
+  (MEI > MSI > MTI > SEI > SSI > STI), `Cpu::set_interrupt_pending`
+  (mask, bool) as the CLINT/PLIC hook for 6b, `wfi` flag +
+  `StepOutcome::Waiting` / `RunOutcome::Waiting` (sleeps until an
+  enabled pending interrupt; wakes even when the interrupt cannot
+  be taken yet, then resumes). MRET/SRET restore privilege + pc +
+  interrupt-enable bits (`Cpu::mret` / `sret` are public so the
+  bridge can reuse them); `return_from_ecall` advances MEPC past
+  the 4-byte ECALL then MRETs. `run()` stops on the first trap /
+  interrupt / WFI sleep (full-system loops should call `step()`
+  directly). New outcomes: `StepOutcome::Interrupt(u64)`,
+  `StepOutcome::Waiting`, `RunOutcome::Interrupted(u64)`,
+  `RunOutcome::Waiting`.
+- `rv-core/src/csr.rs`: `CsrFile::apply_handoff_delegation()`
+  sets medeleg=0xb109 / mideleg=0x222 (the OpenSBI-style values
+  from the proven core, README fix #15). Applied by the
+  machine-mode firmware handoff (6b's boot code) — NOT at reset:
+  a reset CPU leaves both at 0 (all traps to M), which is what
+  the user-mode emulator relies on (it has no S-mode handler).
+- `rv-core/src/mmu.rs`: `Sv39Memory<B>` — a translating bus over
+  any physical bus. 3-level walk (VPN[2]/[1]/[0]), Bare (mode 0)
+  passthrough, pointer-PTE check `!v || (!r && w)` (proven-core
+  fix #17: R=W=X=0, V=1 descends), 1 GiB / 2 MiB superpages with
+  misaligned-superpage faults (low 18 / 9 PPN bits must be 0),
+  permission rules (U-mode only U pages; S-mode no U pages
+  without SUM — loads/stores only, S fetch from a U page always
+  faults; X for fetch, W for store, MXR loads from X pages),
+  A/D bits written back through the bus (never faults on a
+  missing A), non-canonical VAs fault, PTE-read / physical faults
+  become access faults with `tval` = the VA. The CPU pushes
+  satp/privilege/SUM/MXR into the bus via the new
+  `MemoryBus::set_vm_state` hook (default no-op) at the top of
+  every step. `FlatMemory` itself is unchanged for user mode,
+  except its fetch hooks now report instruction-fetch trap kinds
+  (so an Sv39 fetch page fault survives instead of being
+  re-labelled an access fault).
+- `rv-linux-user/src/emu.rs`: after a taken ECALL-U the bridge
+  calls `cpu.return_from_ecall()` (MEPC += 4, MRET back to U);
+  the non-U ECALL arm now reports MEPC (pc is the handler now);
+  `Interrupt` / `Waiting` are stepped through (unreachable in
+  user mode — no device raises interrupts there).
+
+**Deliberate differences from the proven core**
+
+- **`*epc` is the faulting instruction's address for ECALL/EBREAK
+  too** (the handler advances it before returning) — the spec
+  rule, and what the proven core's `take_trap(t, pc)` does. The
+  task brief said "pc+4 for ECALL/EBREAK per spec"; that would be
+  the *resume* address, not the `*epc` value — flagging here so
+  the coordinator can confirm. The bridge path
+  (`return_from_ecall`) is what advances past the ECALL.
+- **Interrupt take rule fixed.** The proven core required
+  MIE/SIE in S/U mode too; the spec takes an interrupt whenever
+  its target privilege is *above* the current one, and only gates
+  on xIE when target == current. So: S-mode takes a non-delegated
+  interrupt regardless of MIE, U-mode takes any enabled pending
+  interrupt regardless of SIE/MIE.
+- **SSIP via `sip` feeds interrupts.** The proven core's
+  effective-MIP read raw MIP only, so an SSIP set through `sip`
+  never fired. Here `effective_mip()` ORs in sip.SSIP.
+- **Superpage misalignment faults + U/SUM/MXR checks added** —
+  the proven core computed superpage addresses without checking
+  the low PPN bits and checked none of the U/SUM/MXR rules.
+- MPRV and mstatus.TSR/TW are not implemented (both read 0, so
+  SRET is always legal in S-mode and WFI is legal in U-mode);
+  MRET does not clear MPRV. DRET stays illegal (no debugger).
+
+**Tests adapted (traps-are-reported → traps-are-taken)**
+
+- `ecall_reports_privilege`, `ebreak_reports_event`,
+  `illegal_instruction_traps`,
+  `compressed_illegal_traps_with_halfword_tval`: the `pc ==
+  faulting pc` assertions became `*epc` / `*cause` / `*tval` /
+  `pc == handler` assertions.
+- `compressed_ebreak_advances_by_two` renamed to
+  `compressed_ebreak_taken_as_trap` (a c.ebreak no longer
+  advances pc by two — it traps to the handler).
+
+**Verification**
+
+- `cargo test --workspace`: **172 passed, 0 failed** (rv-core
+  121, rv-linux-user lib 23, corpus 12, fuzz 1, rv-cli hello 7,
+  rv-cli differential 7) — up from 145. New: 1 decode test
+  (MRET/SRET/WFI/SFENCE.VMA/DRET-illegal), 1 csr test
+  (handoff values), 9 mmu tests (Bare passthrough, 3-level walk,
+  2 MiB + 1 GiB superpages, misaligned-superpage faults,
+  permission faults U/S/SUM/MXR/fetch, A/D write-back, invalid
+  PTE forms, non-canonical VAs, VA tvals), 15 cpu tests (trap
+  entry M/S, vectored tvec, MRET/SRET restore + privilege
+  faults, delegation to S incl. ECALL-U and mideleg, interrupt
+  priority 11>3>7>9>1>5, masking + take rules per privilege,
+  SSIP-via-sip, WFI sleep + wake + wake-without-take, SFENCE.VMA
+  no-op + U-mode fault, ECALL trap + bridge return, Sv39 fetch /
+  load through translation, Sv39 page-fault trap entry,
+  Sv39 fetch from a non-X page, Sv57 WARL through the CPU).
+- `cargo test -p rv-cli`: **7 passed** — hello gate intact
+  (byte-identical `hello from rv64-emu\n`, exit 0; the ECALL
+  trap + `return_from_ecall` round-trip still takes 9 steps).
+- `cargo clippy --workspace --all-targets`: **0 warnings,
+  0 errors**.
+- `cargo fmt --check`: clean.
+
+**Known limits / deferred to 6b**
+
+- Devices + boot are 6b: no CLINT/PLIC/UART yet, so
+  `set_interrupt_pending` has no caller and `TIME` still reads
+  the cycle count; no SBI handling (an S-mode ECALL with no
+  firmware traps to M with mtvec=0, same as the proven core's
+  pre-SBI behaviour).
+- No TLB is cached, so SFENCE.VMA is a pure no-op (ASID/address
+  operands accepted, ignored).
+- `FlatMemory` still faults on misaligned multi-byte accesses;
+  no real cross-compiled binary run yet (same limits as
+  Rounds 2–5).

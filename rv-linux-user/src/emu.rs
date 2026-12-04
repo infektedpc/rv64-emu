@@ -17,7 +17,7 @@
 //! ```
 
 use rv_core::mmu::{FlatMemory, MemoryBus};
-use rv_core::{Cpu, PrivilegeMode, StepOutcome, Trap, TrapKind};
+use rv_core::{Cpu, PrivilegeMode, StepOutcome, Trap, TrapKind, CSR_MEPC};
 
 use crate::elf::{self, ElfError, LoadInfo};
 use crate::stack::{self, InitialStack, STACK_SIZE};
@@ -251,12 +251,18 @@ impl UserEmulator {
                             steps: steps + 1,
                         };
                     }
+                    // The ECALL was taken as a trap (mepc = the
+                    // ECALL, MPP = U, pc = mtvec). Advance past it
+                    // and return to user mode.
+                    self.cpu.return_from_ecall();
                 }
                 StepOutcome::Ecall(kind) => {
                     // ECALL from a non-user mode should not happen in
-                    // user-mode emulation; treat it as a trap.
+                    // user-mode emulation; treat it as a trap. The
+                    // trap was taken, so mepc (not pc, which is now
+                    // the handler) names the ECALL.
                     return RunResult {
-                        outcome: RunOutcome::Trapped(Trap::new(kind, self.cpu.pc)),
+                        outcome: RunOutcome::Trapped(Trap::new(kind, self.cpu.csrs.raw(CSR_MEPC))),
                         steps: steps + 1,
                     };
                 }
@@ -271,6 +277,15 @@ impl UserEmulator {
                         outcome: RunOutcome::Trapped(trap),
                         steps: steps + 1,
                     };
+                }
+                StepOutcome::Interrupt(_) => {
+                    // No device raises interrupts in user mode; if
+                    // one ever fires, the trap was taken and execution
+                    // continues at the handler — keep stepping.
+                }
+                StepOutcome::Waiting => {
+                    // WFI with no device to wake it: keep stepping
+                    // against the budget (the run ends at MaxSteps).
                 }
                 StepOutcome::Halted => {
                     return RunResult {
