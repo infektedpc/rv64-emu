@@ -780,3 +780,174 @@ in `rv-linux-user`)
 - `FlatMemory` still faults on misaligned multi-byte accesses;
   no real cross-compiled binary run yet (same limits as
   Rounds 2–5).
+
+## Round 6b — Devices, system bus, SBI, boot (2026-12-04)
+
+**What landed** (all in `rv-devices`, plus the `--system` / `--kernel`
+modes in `rv-cli`; `rv-core` needed no changes — every hook 6a left
+already existed)
+
+- `rv-devices/src/uart.rs` — NS16550A UART, ported from the proven
+  core's `memory.rs`: THR/RBR, IER, LCR (DLAB), MCR, LSR (THRE/TEMT
+  always set, DR when input waits), SCR, divisor latch. Output to a
+  `Vec` + an optional host-stdout sink (`echo_stdout`, enabled by
+  the system runner so guest output reaches the terminal live).
+- `rv-devices/src/clint.rs` — CLINT, ported: MSIP, MTIMECMP, MTIME
+  at 10 MHz (1 tick per 10 cycles, accumulated).
+- `rv-devices/src/plic.rs` — PLIC, ported: priorities, pending,
+  enables, threshold, claim/complete for the M (0) and S (1)
+  contexts. UART IRQ 10 wired; virtio IRQs unwired (guests poll).
+- `rv-devices/src/fb.rs` — simple framebuffer, ported: 1024x768
+  XRGB8888 default, regs at 0x4000_0000, pixels at 0x4001_0000.
+- `rv-devices/src/virtio.rs` — virtio-MMIO transport + devices,
+  ported from the proven core's `devices.rs`: split virtqueue
+  helpers, legacy virtio-mmio v2 (magic/version/device id, feature
+  and queue registers, notify), blk (read/write/flush, 512-byte
+  sectors, in-memory image), gpu 2D (GET_DISPLAY_INFO,
+  CREATE_2D, UNREF, SET_SCANOUT, FLUSH, TRANSFER_TO_HOST_2D,
+  ATTACH/DETACH_BACKING; 3D returns ERR_UNSPEC), input (device 18,
+  EV_KEY/EV_REL/EV_ABS/EV_SYN, BTN_TOUCH 330).
+- `rv-devices/src/bus.rs` — `SystemBus`, the physical bus
+  implementing `MemoryBus`: RAM at 0x8000_0000 (default 128 MiB,
+  plain `Vec`, byte-wise multi-byte access like the proven core —
+  the Sv39 layer above enforces alignment/permissions), UART /
+  CLINT / PLIC / framebuffer / virtio routing, 32-bit MMIO register
+  fast paths (PLIC claim, virtio notify → queue processing),
+  64-bit CLINT fast path. Unmapped addresses fault with an access
+  fault (load/store/fetch kind by access) — never read as 0.
+- `rv-devices/src/dtb.rs` — the proven core's DTB builder, verbatim
+  (FDT v17: root, chosen, memory, cpus, soc with uart/virtio/
+  clint/plic).
+- `rv-devices/src/sbi.rs` — SBI handler, ported from the proven
+  core's `Cpu::handle_sbi`: legacy putchar/getchar, DBCN
+  write/read/write-byte, TIME set_timer, BASE (spec 2.0, impl id,
+  probe), HSM hart_get_status, IPI/RFNC no-op returning 0. Unknown
+  EIDs/fids return -2, never trap. DBCN memory access goes through
+  the CPU's bus (translates under Sv39). One real difference from
+  the proven core: the caller mode is read from MPP, not the
+  current privilege — the ECALL was already taken as a trap by the
+  time the runner calls the handler, so the CPU is in M-mode.
+  TIME set_timer also clears STIP (OpenSBI parity: the handled
+  timer interrupt must not retake).
+- `rv-devices/src/system.rs` — `SystemEmulator`: bare-metal ELF
+  loader (PT_LOAD to physical addresses, BSS zeroed, M-mode entry,
+  SP = top of RAM, no delegation) and `load_linux_kernel` (ELF
+  vmlinux or flat Image magic `RSC\x05` at 0x38 loaded at
+  0x80200000; initrd just below the DTB; DTB 1 MiB below top of
+  RAM; a0 = hartid 0, a1 = DTB address; delegation applied via
+  `apply_handoff_delegation`; S-mode entry). The run loop pumps
+  the CLINT (1 cycle/step) + PLIC bits into `set_interrupt_pending`
+  each step (MTIP/MSIP/MEIP from the machine sources, SEIP straight
+  from the PLIC S context — a kernel enables S-context sources and
+  there is no M firmware to set M-context enables; STIP is
+  level-driven from the timer), delivers pending virtio-input
+  events, intercepts ECALL-S/U as SBI calls (then
+  `return_from_ecall`), halts on the EBREAK convention (a0 =
+  0xdead, exit code in a1), advances time 10,000 cycles per WFI
+  wait, and fails loudly (instead of spinning) when a trap or
+  interrupt lands on address 0 (no handler installed). Machine
+  timer/external/software interrupts taken with no M handler are
+  forwarded to the S-level pending bit + MRET (minimal M-mode
+  firmware for a kernel); MTIP is suppressed after a forward until
+  the guest programs a new mtimecmp, or the M-trap would retake
+  forever and STI would never run.
+- `rv-cli`: `--system <elf>` (bare-metal boot) and
+  `--kernel <image> [--initrd FILE] [--bootargs ARGS]` (Linux
+  boot, default bootargs `console=ttyS0`). Mutually exclusive;
+  differential mode (`--expect-*`) stays user-mode only (usage
+  error). `--max-instructions` / `--trace` / `--dump-regs` apply.
+  Exit codes: guest halt code, 124 on budget exhaustion, 1 on
+  guest failure / load error, 2 on usage errors.
+
+**Bugs found while porting (in the new test harness, not the CPU)**
+
+- The SBI handler first read the caller mode from the current
+  privilege — but the trap already moved the CPU to M, so every
+  SBI call looked like an M-mode ECALL and the hello boot failed
+  with "SBI call not handled". Fixed by reading MPP (see above);
+  pinned by the hello boot test.
+- Two test-harness bugs, both in `virtio.rs` tests: the blk status
+  byte was laid out inside the 512-byte data buffer (one zeroed
+  byte failed the whole read), and `gpu_cmd` reused avail index 0
+  for every command (the device saw nothing new after the first).
+  Fixed with non-overlapping buffers and a fresh avail index per
+  submit.
+
+**Verification**
+
+- `cargo test --workspace`: **224 passed, 0 failed** (rv-core 122
+  unchanged, rv-linux-user lib 23, corpus 12, fuzz 1, rv-cli hello
+  7, rv-cli differential 7, rv-cli system 5 new, rv-devices 47
+  new) — up from 172. New coverage: UART registers + IRQ
+  drop-on-drain, CLINT mtime/mtimecmp + byte access, PLIC
+  claim/threshold/contexts, framebuffer pixels + resize, virtio
+  transport registers, blk read/write/past-end, gpu 2D
+  create/scanout/transfer + display-info + 3D rejection, input
+  event delivery, system-bus routing incl. unmapped MMIO faults,
+  SBI putchar/DBCN/TIME/BASE/HSM/IPI/RFNC/unknown-EID, DTB header,
+  kernel flat-Image layout (entry, DTB magic, initrd placement,
+  handoff registers), MTI forward + suppression + re-arm, trap-to-
+  zero and EBREAK failure paths.
+- **Hello-boot gate (direct runs of the built binary):**
+  `rv64-emu --system sample/hello/hello.elf` prints exactly
+  `hello from rv64emu\r\nsbi: hello\r\ndbcn: hello\r\n` to stdout,
+  exit 0 — verified byte-identical (`od -c`) and by the
+  `system_boots_hello_elf_and_prints_three_lines` CLI test.
+- `cargo test -p rv-cli`: **19 passed** — hello gate intact.
+- `cargo clippy --workspace --all-targets`: **0 warnings,
+  0 errors**.
+- `cargo fmt --check`: clean.
+
+**Known limits / deferred**
+
+- **Debian kernel boot (stretch goal): NOT attempted — no kernel
+  image exists in the sandbox.** Searched the whole workspace: no
+  vmlinuz, flat Image, or initrd anywhere (the proven core's
+  README says its test image is the Debian trixie riscv64 netboot
+  kernel, downloaded from deb.debian.org, and is not checked in).
+  The kernel path itself is exercised by tests with a synthetic
+  flat Image (magic detection, 0x80200000 load, DTB + initrd
+  placement, S-mode handoff), and the proven core's own README
+  records that the real kernel stalls before any UART output even
+  in its harness — so a download would most likely reproduce a
+  known stall, not a boot. A real kernel boot remains unproven on
+  this emulator.
+- The timer-interrupt forward is minimal M firmware: it forwards
+  MTI/MEI/MSI to the S-level bits. A guest that enables M-context
+  PLIC sources with no mtvec installed will spin on the forward
+  (it fails only on unforwardable causes); a real M-mode guest is
+  expected to install its own mtvec.
+- The pump drives STIP level-wise from the timer (not only via the
+  forward), so a kernel that never calls SBI set_timer after
+  handling STI would retake STI — Linux always re-arms via
+  set_timer, which clears it.
+- `FlatMemory` still faults on misaligned multi-byte accesses;
+  the system bus does not (byte-wise, like the proven core).
+- No multi-hart: HSM hart_get_status returns started only for
+  hart 0; IPI/RFNC are no-ops.
+
+## Round 6 — complete (6a traps + Sv39, 6b devices + SBI + boot, 2026-12-04)
+
+Round 6a (trap machinery, taken traps, delegation, interrupt
+priority, WFI, Sv39 translation) + Round 6b (above) together: the
+full-system half of `rv64-emu` — a CPU that takes traps and
+interrupts, an Sv39 MMU, real devices on a QEMU-`virt`-like bus,
+an SBI handler, a DTB builder, and a system runner that boots a
+bare-metal ELF to a halt and can load a Linux kernel with the
+OpenSBI-style handoff. Test counts: **224 passed, 0 failed**
+(rv-core 122, rv-linux-user lib 23, corpus 12, fuzz 1, rv-cli 19,
+rv-devices 47), up from 145 at the start of Round 6 (172 after
+6a, 224 after 6b). Clippy 0 warnings, fmt clean, hello gate intact
+in both user mode (`hello from rv64-emu`, exit 0) and system mode
+(three UART lines, exit 0).
+
+**Known limits (whole of Round 6)**
+
+- Debian kernel boot unproven (see 6b stretch note above): no
+  kernel image in the sandbox; the kernel path is tested only with
+  a synthetic flat Image.
+- No TLB is cached, so SFENCE.VMA is a pure no-op.
+- `FlatMemory` still faults on misaligned multi-byte accesses; no
+  real cross-compiled Linux binary run yet (same limits as
+  Rounds 2–5).
+- Virtio IRQs are unwired (guests poll); virtio-gpu is 2D only.

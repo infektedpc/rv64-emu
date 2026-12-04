@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 rv-core = { path = "../rv-core" }
+rv-devices = { path = "../rv-devices" }
 rv-linux-user = { path = "../rv-linux-user" }
 
 [[bin]]

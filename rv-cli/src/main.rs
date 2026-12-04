@@ -15,6 +15,14 @@
 //! `EBREAK`, or an exhausted step budget exits non-zero with a
 //! message on stderr.
 //!
+//! System mode (`--system` / `--kernel`): instead of user mode,
+//! boot a bare-metal ELF (`--system`) or a Linux kernel
+//! (`--kernel`, ELF vmlinux or flat Image) on the full machine
+//! (RAM + UART + CLINT + PLIC + virtio). Guest UART output goes to
+//! this process's stdout. A bare-metal guest halts with the EBREAK
+//! convention (a0 = 0xdead, exit code in a1); a kernel runs until
+//! the step budget runs out (exit 124) or fails.
+//!
 //! Differential mode (`--expect-*`): instead of passing the guest's
 //! stdout/stderr through, the runner captures them and compares
 //! them (and the exit code) against the given files/code. A mismatch
@@ -28,6 +36,7 @@
 
 use std::process::ExitCode;
 
+use rv_devices::{SystemEmulator, SystemOutcome, SystemRunOptions};
 use rv_linux_user::{RunOptions, RunOutcome, UserEmulator};
 
 const USAGE: &str = "rv64-emu — RISC-V (RV64) emulator for Linux
@@ -45,6 +54,15 @@ options:
                          the file's bytes
   --expect-exit CODE     differential mode: guest exit code must be
                          CODE (0..255)
+  --system               system mode: boot <program> as a bare-metal
+                         ELF (M-mode entry, no delegation, UART to
+                         stdout)
+  --kernel               system mode: boot <program> as a Linux kernel
+                         (ELF or flat Image, OpenSBI-style S-mode
+                         handoff with a DTB)
+  --initrd FILE          initrd image for --kernel
+  --bootargs ARGS        kernel command line for --kernel
+                         (default: console=ttyS0)
   --                     end of options
   -h, --help             show this help
 
@@ -66,6 +84,10 @@ struct Args {
     expect_stdout: Option<String>,
     expect_stderr: Option<String>,
     expect_exit: Option<i32>,
+    system: bool,
+    kernel: bool,
+    initrd: Option<String>,
+    bootargs: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -79,6 +101,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         expect_stdout: None,
         expect_stderr: None,
         expect_exit: None,
+        system: false,
+        kernel: false,
+        initrd: None,
+        bootargs: None,
     };
     let mut i = 0;
     let mut seen_dashdash = false;
@@ -93,6 +119,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             match a.as_str() {
                 "--trace" => args.trace = true,
                 "--dump-regs" => args.dump_regs = true,
+                "--system" => args.system = true,
+                "--kernel" => args.kernel = true,
+                "--initrd" => {
+                    i += 1;
+                    let f = argv.get(i).ok_or("--initrd needs a file")?;
+                    args.initrd = Some(f.clone());
+                }
+                "--bootargs" => {
+                    i += 1;
+                    let b = argv.get(i).ok_or("--bootargs needs arguments")?;
+                    args.bootargs = Some(b.clone());
+                }
                 "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0);
@@ -151,6 +189,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     if args.program.is_empty() {
         return Err("no program given".to_string());
+    }
+    if args.system && args.kernel {
+        return Err("--system and --kernel are mutually exclusive".to_string());
     }
     Ok(args)
 }
@@ -283,6 +324,70 @@ fn differential_exit(
     }
 }
 
+/// System mode: boot a bare-metal ELF (`--system`) or a Linux
+/// kernel (`--kernel`) on the full machine. Guest UART output goes
+/// to this process's stdout. Exit code: the guest's halt code
+/// (EBREAK convention), 124 on an exhausted step budget, 1 on a
+/// guest failure or load error.
+fn run_system(args: &Args, bytes: &[u8]) -> ExitCode {
+    let mut emu = SystemEmulator::with_default_ram();
+    if args.system {
+        if let Err(e) = emu.load_elf(bytes) {
+            eprintln!("rv64-emu: cannot load {}: {e}", args.program);
+            return ExitCode::from(1);
+        }
+    } else {
+        let initrd = match &args.initrd {
+            Some(path) => match std::fs::read(path) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("rv64-emu: cannot read initrd {path}: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => None,
+        };
+        let bootargs = args.bootargs.as_deref().unwrap_or("console=ttyS0");
+        if let Err(e) = emu.load_linux_kernel(bytes, initrd.as_deref(), bootargs) {
+            eprintln!("rv64-emu: cannot load kernel {}: {e}", args.program);
+            return ExitCode::from(1);
+        }
+    }
+    emu.set_uart_echo(true);
+    let result = emu.run(SystemRunOptions {
+        max_steps: args.max_instructions,
+        trace: args.trace,
+    });
+    match result.outcome {
+        SystemOutcome::Halted(code) => {
+            if args.dump_regs {
+                emu.dump_regs();
+            }
+            ExitCode::from(code as u8)
+        }
+        SystemOutcome::MaxSteps => {
+            eprintln!(
+                "rv64-emu: step budget exhausted ({} instructions) at pc {:#x}",
+                result.steps, emu.cpu.pc
+            );
+            if args.dump_regs {
+                emu.dump_regs();
+            }
+            ExitCode::from(124)
+        }
+        SystemOutcome::Failed(msg) => {
+            eprintln!(
+                "rv64-emu: guest failed: {msg} at pc {:#x} after {} steps",
+                emu.cpu.pc, result.steps
+            );
+            if args.dump_regs {
+                emu.dump_regs();
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&argv) {
@@ -320,6 +425,16 @@ fn main() -> ExitCode {
         },
         None => None,
     };
+
+    // System mode branches off here: no user-mode emulator, no
+    // differential comparison (the guest's UART is its stdout).
+    if args.system || args.kernel {
+        if differential {
+            eprintln!("rv64-emu: --expect-* (differential mode) is user-mode only");
+            return ExitCode::from(2);
+        }
+        return run_system(&args, &bytes);
+    }
 
     let mut emu = UserEmulator::new();
     if differential {
