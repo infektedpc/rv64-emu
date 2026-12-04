@@ -187,6 +187,102 @@ slots (values set by the handoff code in a later round).
 - `Cpu::run` is not used by the emulator loop (it stops at the
   first ECALL); the loop steps the CPU directly.
 
+## Round 4a — F extension (2026-12-04)
+
+**What landed** (all in `rv-core`, plus one stale-trap test updated
+in `rv-linux-user`)
+
+- `rv-core/src/decode.rs`: new `Instruction::FloatLoad` (FLW,
+  opcode 0x07 funct3 2), `FloatStore` (FSW, 0x27 funct3 2),
+  `Fma` (0x43/0x47/0x4b/0x4f, fmt=0 only, rm validated: 5/6
+  reserved → `Illegal`), `FloatOp` (0x53, even funct7 only).
+  Decoder validates the rest: FSQRT rs2==0, FSGNJ funct3 ≤ 2,
+  FMIN/FMAX ≤ 1, FCMP ≤ 2, FCVT rs2 ≤ 3, FMV.X.W/FCLASS rs2 ≤ 1,
+  FMV.W.X rs2==0. FLD/FSD, FMA.D (fmt=1), odd-funct7 FP-OP and
+  FCVT.S.D (0x22/0x23) stay `Illegal` for the D round.
+- `rv-core/src/cpu.rs`: `execute_fma` + `execute_fp_op` —
+  FLW/FSW, FMADD.S/FMSUB.S/FNMSUB.S/FNMADD.S (single-rounding via
+  `f32::mul_add`), FADD/SUB/MUL/DIV/SQRT.S, FSGNJ(N/X).S,
+  FMIN/FMAX.S, FCVT.W/WU/L/LU.S, FEQ/FLT/FLE.S, FCLASS.S,
+  FCVT.S.W/WU/L/LU, FMV.W.X/FMV.X.W. NaN-boxing via the existing
+  `set_f32`; `misa` now reports F (bit 5). Stale tests updated:
+  `illegal_instruction_traps` and `trap_stops_the_run` now use FLD,
+  `misa_reports_mac` expects F set / D clear.
+- Rounding: RNE is real (Rust f32/f64 ops are RNE); rm=1 (RTZ)
+  truncates on conversions, rm=7 (DYN) reads `frm` from fcsr, other
+  modes are accepted and treated as RNE.
+- fflags: NV/DZ/OF/UF/NX actually accumulated into `fcsr.fflags`
+  (the proven core's `set_fflags` was dead code). Exactness for NX
+  uses exact f64 pairs (Knuth TwoSum) for add/sub/FMA, exact
+  products for mul — a plain f64 intermediate can itself round
+  across an f32 midpoint and set NX spuriously (the FMA test pins
+  such a case). Signaling NaNs canonicalize to quiet (0x7fc00000)
+  with NV; quiet-NaN results canonicalize too; FSGNJ preserves NaN
+  payloads (bit op, no flags). Comparisons with NaN are false
+  (sNaN also sets NV). FMIN/FMAX return the non-NaN operand,
+  canonical NaN if both NaN, with the spec's signed-zero rules
+  (FMIN(-0,+0)=-0, FMAX(-0,+0)=+0).
+
+**Verification**
+
+- `cargo test --workspace`: **113 passed, 0 failed** (rv-core 84,
+  rv-linux-user 22, rv-cli 7) — up from 102. New: 10 F execution
+  tests + 1 F decode test. New coverage: arithmetic incl. -0,
+  infinities, NaN, sNaN/qNaN; FMA single-rounding (a=1.6875,
+  b=0x3fdd1c50, c=-2^-100 → 0x403a8fe3, where double-rounding gives
+  0x403a8fe4; FMSUB/FNMSUB/FNMADD bit patterns also pinned);
+  conversions incl. RNE ties (2.5→2, 3.5→4), RTZ, overflow/NaN →
+  max int + NV, int→float NX; comparisons + all ten FCLASS.S
+  classes; sign-injection (incl. NaN-payload preservation), min/max
+  NaN + signed-zero; fflags accumulation (DZ|OF|NX = 0x0d) and
+  frm/DYN (RTZ via frm=1); NaN-boxing round-trip
+  (FMV.W.X → FADD.S → FMV.X.W); FLW/FSW round-trip + misaligned
+  traps; D forms still trap.
+- `cargo test -p rv-cli`: **7 passed** — hello gate intact.
+- `cargo clippy --workspace --all-targets`: **0 warnings, 0 errors**.
+- `cargo fmt --check`: clean.
+
+**Deliberate differences from the proven core**
+
+- **FMA opcode mapping fixed.** The proven core negated the wrong
+  operand for FMSUB/FNMSUB and treated FNMSUB/FNMADD (0x4b/0x4f)
+  as double (its `is_double` tested the opcode, not fmt bits
+  [26:25]). Here 0x43=a*b+c, 0x47=a*b-c, 0x4b=-(a*b)+c,
+  0x4f=-(a*b)-c, fmt=0 only.
+- **Conversions are rm-aware.** The proven core ignored rm (its
+  float-to-int conversions always truncated, RTZ). Here RNE
+  (`round_ties_even`) is the default, RTZ truncates.
+- **fflags are accumulated** (see above); the proven core never set
+  them. **MULH-style note:** like Round 3's MULH fix, porting
+  surfaced real bugs in the source; the fixes are pinned by tests.
+
+**Compressed FLW/FSW — NOT implemented, deliberately.** There are
+no C.FLW/C.FSW encodings in RV64: they are RV32-only. In RV64 the
+quadrant-0 funct3 1/5 slots (and quadrant-2 funct3 1/5) are
+C.FLD/C.FSD/C.FLDSP/C.FSDSP — D-extension forms, which stay `None`
+until the D round. Decoding them as FLW/FSW would mis-execute real
+RV64 binaries. No compressed-F test exists for this reason; the
+existing `compressed_illegal_traps_with_halfword_tval` test still
+pins c.fld (0x2000) as trapping.
+
+**Known limits / deferred to later rounds**
+
+- D (Round 4b): FLD/FSD, FMA.D, all odd-funct7 FP-OP, FCVT.S.D/D.S,
+  and the C.FLD/C.FSD/C.FLDSP/C.FSDSP expansions still trap / are
+  `None`. `misa` bit 3 (D) still clear.
+- Rounding is RNE-only in effect: RDN/RUP/RMM are accepted and
+  treated as RNE; only RTZ (directly or via frm/DYN) changes
+  behaviour, and only on conversions. FMA/arithmetic ignore rm
+  beyond acceptance.
+- FDIV/FSQRT NX uses the correctly-rounded f64 quotient/root, not
+  an exact value: a pathological double-rounding case could mis-set
+  NX there (add/sub/mul/FMA are exact via TwoSum/product).
+- FCVT.S.LU for u64 > 2^53 goes through f64, so NX can be missed
+  on huge unsigned inputs.
+- **riscv-tests (RV64UF) NOT available offline** (same limit as
+  Round 3): no `rv64u*` binaries, no cross-gcc, no QEMU.
+  Coverage relies on the targeted tests above.
+
 ## Round 3 — M, A, C (2026-12-04)
 
 **What landed** (all in `rv-core`, plus a trace-path update in
