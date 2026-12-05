@@ -26,6 +26,28 @@ Each crate is self-contained (its own `Cargo.toml`, `src/`,
 `README` where applicable) so it pushes cleanly as its own repo.
 Everything is UTF-8 text only — no binaries, no generated files.
 
+## Checkout layout
+
+The four repos are siblings under one parent directory — the
+crates find each other through relative path dependencies
+(`../../rv-core`, `../../rv-devices`, `../rv64-emu/rv-linux-user`),
+so do **not** nest one repo inside another:
+
+```
+<parent>/
+  rv-core/        # infektedpc/rv-core
+  rv-devices/     # infektedpc/rv-devices
+  rv64-emu/       # infektedpc/rv64-emu (rv-linux-user + rv-cli only)
+  rv64-emu-gui/   # infektedpc/rv64-emu-gui
+```
+
+```sh
+git clone https://github.com/infektedpc/rv-core.git
+git clone https://github.com/infektedpc/rv-devices.git
+git clone https://github.com/infektedpc/rv64-emu.git
+git clone https://github.com/infektedpc/rv64-emu-gui.git
+```
+
 ## Round status
 
 See [ROUNDLOG.md](ROUNDLOG.md). Round 1 (skeleton + RV64I core)
@@ -48,6 +70,10 @@ codes are usage errors (exit 2). See `rv-cli/tests/differential.rs`
 and the corpus in `rv-linux-user/tests/corpus.rs` for examples.
 
 ## Build
+
+Clone the four repos side by side first (see "Checkout layout"
+above — `rv-core` and `rv-devices` are siblings of this repo, not
+inside it), then:
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"

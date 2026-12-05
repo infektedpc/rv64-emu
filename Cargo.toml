@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "rv-core",
-    "rv-devices",
     "rv-linux-user",
     "rv-cli",
 ]
